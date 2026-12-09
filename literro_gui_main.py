@@ -1,3 +1,8 @@
+from html import escape
+from pathlib import Path
+
+import pymupdf
+from PySide6.QtGui import QIcon, QAction, QImage, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QVBoxLayout, QHBoxLayout,
@@ -6,19 +11,20 @@ from PySide6.QtWidgets import (
     QLabel, QTextEdit, QMessageBox,
     QFileDialog, QComboBox, QSplitter,
     QListWidget, QListWidgetItem,
-
     QToolBar,
     QTabWidget,
     QMenu,
-    QCheckBox
+    QCheckBox,
+    QTextBrowser, QScrollArea, QDialogButtonBox
 )
-
-from PySide6.QtGui import QIcon, QAction
-from PySide6.QtCore import Qt
 
 from db import Database
 from models import Reference, RefType, Author
 from exporter import export_txt
+from pdf_import import extract_metadata
+
+from PySide6.QtGui import QIcon, QAction, QImage, QPixmap
+from PySide6.QtCore import Qt, QUrl
 
 from firebase_sync import (
     upload_to_cloud,
@@ -166,6 +172,102 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self.accept)
         layout.addWidget(save_btn)
 
+class QuoteDialog(QDialog):
+    def __init__(self, text="", page="", comment="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Цитата")
+        self.resize(450, 320)
+
+        layout = QFormLayout(self)
+        self.text_edit = QTextEdit()
+        self.text_edit.setPlainText(text)
+        self.page_edit = QLineEdit(page)
+        self.comment_edit = QLineEdit(comment)
+
+        layout.addRow("Текст", self.text_edit)
+        layout.addRow("Страница", self.page_edit)
+        layout.addRow("Комментарий", self.comment_edit)
+
+        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        box.accepted.connect(self.validate)
+        box.rejected.connect(self.reject)
+        layout.addRow(box)
+
+    def validate(self):
+        if not self.text_edit.toPlainText().strip():
+            QMessageBox.warning(self, "Ошибка", "Введите текст цитаты")
+            return
+        self.accept()
+
+    def values(self):
+        return (self.text_edit.toPlainText().strip(),
+                self.page_edit.text().strip(),
+                self.comment_edit.text().strip())
+
+class PdfPreview(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.doc = None
+        self.page_no = 0
+
+        layout = QVBoxLayout(self)
+
+        nav = QHBoxLayout()
+        self.prev_btn = QPushButton("◀")
+        self.next_btn = QPushButton("▶")
+        self.page_label = QLabel("")
+        self.prev_btn.clicked.connect(lambda: self.go(-1))
+        self.next_btn.clicked.connect(lambda: self.go(1))
+        nav.addWidget(self.prev_btn)
+        nav.addWidget(self.page_label)
+        nav.addWidget(self.next_btn)
+        nav.addStretch()
+        layout.addLayout(nav)
+
+        self.image = QLabel(alignment=Qt.AlignCenter)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.image)
+        layout.addWidget(scroll)
+
+    def load(self, path):
+        if self.doc:
+            self.doc.close()
+            self.doc = None
+        self.page_no = 0
+
+        if not path:
+            self._message("PDF не прикреплён")
+        elif not Path(path).exists():
+            self._message("Файл не найден")
+        else:
+            try:
+                self.doc = pymupdf.open(path)
+                self.render()
+            except Exception as e:
+                self._message(f"Не удалось открыть PDF:\n{e}")
+
+    def _message(self, text):
+        self.image.setPixmap(QPixmap())
+        self.image.setText(text)
+        self.page_label.setText("")
+        self.prev_btn.setEnabled(False)
+        self.next_btn.setEnabled(False)
+
+    def go(self, delta):
+        if self.doc and 0 <= self.page_no + delta < len(self.doc):
+            self.page_no += delta
+            self.render()
+
+    def render(self):
+        page = self.doc[self.page_no]
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                     QImage.Format_RGB888).copy()
+        self.image.setPixmap(QPixmap.fromImage(img))
+        self.page_label.setText(f"Стр. {self.page_no + 1} / {len(self.doc)}")
+        self.prev_btn.setEnabled(self.page_no > 0)
+        self.next_btn.setEnabled(self.page_no < len(self.doc) - 1)
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -219,6 +321,9 @@ class MainWindow(QMainWindow):
 
         self.add_btn = QPushButton("➕ Добавить")
         self.delete_btn = QPushButton("🗑 Удалить")
+        self.import_btn = QPushButton("📥 Из PDF")
+        self.import_btn.clicked.connect(self.import_pdf)
+        buttons.addWidget(self.import_btn)
         self.export_btn = QPushButton("📄 Экспорт")
         self.upload_btn = QPushButton("☁ Upload")
         self.download_btn = QPushButton("☁ Download")
@@ -272,35 +377,46 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
 
-        self.details = QListWidget()
+        self.details = QTextBrowser()
+        self.details = QTextBrowser()
+        self.details.setOpenLinks(False)
+        self.details.anchorClicked.connect(self.open_link)
         self.details.setStyleSheet("""
-            QListWidget::item {
-                background: #eef2ff;
-                border-radius: 8px;
-                margin: 4px;
-                padding: 10px;
-            }
-
-            QListWidget::item:selected {
-                background: #dbeafe;
-                color: black;
+            QTextBrowser {
+                background: white;
+                border: 1px solid #d0d7de;
+                border-radius: 10px;
+                padding: 8px;
             }
         """)
-        self.details.setSpacing(6)
+
         right_layout.addWidget(QLabel("Информация о записи"))
 
-        self.pdf_placeholder = QLabel("📄 PDF preview")
-        self.pdf_placeholder.setStyleSheet("""
-            QLabel {
-                background: white;
-                border-radius: 10px;
-                padding: 30px;
-                border: 1px solid #d0d7de;
-            }
-        """)
+        quotes_tab = QWidget()
+        q_layout = QVBoxLayout(quotes_tab)
 
+        self.quotes_list = QListWidget()
+        self.quotes_list.setWordWrap(True)
+        self.quotes_list.setSpacing(4)
+        q_layout.addWidget(self.quotes_list)
+
+        q_buttons = QHBoxLayout()
+        add_q = QPushButton("➕ Цитата")
+        edit_q = QPushButton("✏ Изменить")
+        del_q = QPushButton("🗑 Удалить")
+        add_q.clicked.connect(self.add_quote)
+        edit_q.clicked.connect(self.edit_quote)
+        del_q.clicked.connect(self.delete_quote)
+        for b in (add_q, edit_q, del_q):
+            q_buttons.addWidget(b)
+        q_layout.addLayout(q_buttons)
+
+        self.quotes_list.itemDoubleClicked.connect(lambda _: self.edit_quote())
+
+        self.pdf_preview = PdfPreview()
         self.tabs.addTab(self.details, "Информация")
-        self.tabs.addTab(self.pdf_placeholder, "PDF")
+        self.tabs.addTab(self.pdf_preview, "PDF")
+        self.tabs.addTab(quotes_tab, "Цитаты")
 
         right_layout.addWidget(self.tabs)
 
@@ -404,31 +520,48 @@ class MainWindow(QMainWindow):
 
     def show_details(self):
         self.details.clear()
+        self.pdf_preview.load("")
+        self.quotes_list.clear()
 
         row = self.table.currentRow()
-
         if row < 0:
             return
 
-        ref_id = int(self.table.item(row, 0).text())
-        ref = self.db.get(ref_id)
-
+        ref = self.db.get(int(self.table.item(row, 0).text()))
         if not ref:
             return
 
-        data = [
-            f"Тип: {TYPE_NAMES.get(ref.ref_type, ref.ref_type.value)}",
-            f"Название: {ref.title}",
-            f"Авторы: {', '.join(a.full_name('full') for a in ref.authors)}",
-            f"Год: {ref.year or ''}",
-            f"Теги: {', '.join(ref.tags)}",
-            f"Ссылка: {ref.url}",
-            f"PDF: {ref.file_path}",
-            f"Заметка: {ref.note}",
+        def line(label, value):
+            return f"<tr><td><b>{label}:</b>&nbsp;</td><td>{value}</td></tr>"
+
+        authors = ", ".join(a.full_name("full") for a in ref.authors)
+        rows = [
+            line("Тип", escape(TYPE_NAMES.get(ref.ref_type, ref.ref_type.value))),
+            line("Название", escape(ref.title)),
+            line("Авторы", escape(authors)),
+            line("Год", escape(str(ref.year or ""))),
+            line("Теги", escape(", ".join(ref.tags))),
         ]
 
-        for item in data:
-            self.details.addItem(QListWidgetItem(item))
+        if ref.url:
+            u = escape(ref.url, quote=True)
+            rows.append(line("Ссылка", f'<a href="{u}">{u}</a>'))
+
+        if ref.file_path:
+            p = Path(ref.file_path)
+            if p.exists():
+                href = QUrl.fromLocalFile(str(p)).toString()
+                rows.append(line("PDF", f'<a href="{href}">📄 Открыть {escape(p.name)}</a>'))
+            else:
+                rows.append(line("PDF", f"файл не найден: {escape(ref.file_path)}"))
+
+        if ref.note:
+            rows.append(line("Заметка", escape(ref.note).replace("\n", "<br>")))
+
+        self.details.setHtml(f"<table cellpadding='4'>{''.join(rows)}</table>")
+
+        self.pdf_preview.load(ref.file_path)
+        self.load_quotes()
 
     def add_reference(self):
         dialog = AddReferenceDialog(parent=self)
@@ -712,6 +845,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.db.close()
+        self.pdf_preview.load("")
         event.accept()
 
     def upload_cloud(self):
@@ -749,6 +883,70 @@ class MainWindow(QMainWindow):
                 "Ошибка",
                 str(e)
             )
+
+    def import_pdf(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Выбрать PDF", "", "PDF (*.pdf)")
+        if not path:
+            return
+        try:
+            ref = extract_metadata(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", str(e))
+            return
+
+        dialog = AddReferenceDialog(ref=ref, parent=self)  # предзаполненная форма
+        if dialog.exec():
+            self.db.save(dialog.get_reference())
+            self.load_data()
+
+    def current_ref_id(self):
+        row = self.table.currentRow()
+        return int(self.table.item(row, 0).text()) if row >= 0 else None
+
+    def load_quotes(self):
+        self.quotes_list.clear()
+        ref_id = self.current_ref_id()
+        if ref_id is None:
+            return
+        for q in self.db.quotes(ref_id):
+            label = f"«{q.text}»"
+            if q.page:
+                label += f"  (с. {q.page})"
+            if q.comment:
+                label += f"\n💬 {q.comment}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, (q.id, q.text, q.page, q.comment))
+            self.quotes_list.addItem(item)
+
+    def add_quote(self):
+        ref_id = self.current_ref_id()
+        if ref_id is None:
+            QMessageBox.information(self, "Цитаты", "Сначала выберите запись в таблице")
+            return
+        dlg = QuoteDialog(parent=self)
+        if dlg.exec():
+            self.db.add_quote(ref_id, *dlg.values())
+            self.load_quotes()
+
+    def edit_quote(self):
+        item = self.quotes_list.currentItem()
+        if not item:
+            return
+        qid, text, page, comment = item.data(Qt.UserRole)
+        dlg = QuoteDialog(text, page, comment, parent=self)
+        if dlg.exec():
+            self.db.update_quote(qid, *dlg.values())
+            self.load_quotes()
+
+    def delete_quote(self):
+        item = self.quotes_list.currentItem()
+        if item:
+            self.db.delete_quote(item.data(Qt.UserRole)[0])
+            self.load_quotes()
+
+    def open_link(self, url):
+        if not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "Ошибка", f"Не удалось открыть:\n{url.toString()}")
 
 
 if __name__ == "__main__":

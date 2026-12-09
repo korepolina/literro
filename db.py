@@ -80,6 +80,16 @@ class TagORM(BaseModel):
     reference = pw.ForeignKeyField(ReferenceORM, backref="tag_rows",
                                    on_delete="CASCADE")
 
+class QuoteORM(BaseModel):
+    class Meta:
+        table_name = "quotes"
+
+    reference  = pw.ForeignKeyField(ReferenceORM, backref="quotes",
+                                    on_delete="CASCADE")
+    text       = pw.TextField()
+    page       = pw.CharField(max_length=32, default="")
+    comment    = pw.TextField(default="")
+    created_at = pw.DateTimeField(default=datetime.utcnow)
 
 def _authors_to_json(authors: list[Author]) -> str:
     return json.dumps(
@@ -173,6 +183,7 @@ def _ref_to_dict(ref: Reference) -> dict:
         note=ref.note,
         abstract=ref.abstract,
         file_path=ref.file_path,
+        is_deleted=ref.is_deleted,
         updated_at=datetime.utcnow(),
     )
 
@@ -231,7 +242,7 @@ class Database:
             yield
 
     def _migrate(self) -> None:
-        _db.create_tables([ReferenceORM, TagORM], safe=True)
+        _db.create_tables([ReferenceORM, TagORM, QuoteORM], safe=True)
         cur = self._raw.cursor()
         cur.executescript(_FTS_DDL)
         cur.executescript(_FTS_TRIGGERS)
@@ -354,3 +365,33 @@ class Database:
             if n:
                 by_type[rt.value] = n
         return {"total": total, "by_type": by_type, "tags": len(self.all_tags())}
+
+    def add_quote(self, ref_id, text, page="", comment=""):
+        return QuoteORM.create(reference=ref_id, text=text,
+                               page=page, comment=comment).id
+
+    def quotes(self, ref_id):
+        return list(QuoteORM.select()
+                    .where(QuoteORM.reference == ref_id)
+                    .order_by(QuoteORM.created_at))
+
+    def update_quote(self, quote_id, text, page, comment):
+        QuoteORM.update(text=text, page=page, comment=comment) \
+            .where(QuoteORM.id == quote_id).execute()
+
+    def delete_quote(self, quote_id):
+        QuoteORM.delete().where(QuoteORM.id == quote_id).execute()
+
+    def upsert(self, ref: Reference) -> Reference:
+        if ref.id is not None and ReferenceORM.get_or_none(ReferenceORM.id == ref.id) is None:
+            data = _ref_to_dict(ref)
+            data["created_at"] = datetime.utcnow()
+            with _db.atomic():
+                row = ReferenceORM.create(id=ref.id, **data)
+                tags = json.loads(data["tags_json"])
+                if tags:
+                    TagORM.insert_many(
+                        [{"tag": t, "reference_id": row.id} for t in tags]
+                    ).execute()
+            return _orm_to_ref(row)
+        return self.save(ref)

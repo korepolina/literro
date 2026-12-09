@@ -98,6 +98,11 @@ class Reference:
     note: str                    = ""
     abstract: str                = ""
 
+    tags: list[str]              = field(default_factory=list)
+    note: str                    = ""
+    abstract: str                = ""
+    file_path: str               = ""
+
     created_at: Optional[datetime]  = None
     updated_at: Optional[datetime]  = None
     synced_at: Optional[datetime]   = None
