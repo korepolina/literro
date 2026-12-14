@@ -1,8 +1,9 @@
 from html import escape
+from datetime import datetime
 from pathlib import Path
-
+import qtawesome as qta
 import pymupdf
-from PySide6.QtGui import QIcon, QAction, QImage, QPixmap, QDesktopServices
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QVBoxLayout, QHBoxLayout,
@@ -15,22 +16,24 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QMenu,
     QCheckBox,
-    QTextBrowser, QScrollArea, QDialogButtonBox
+    QTextBrowser, QDialogButtonBox,
+    QSizePolicy
 )
+from PySide6.QtCore import QTimer
 
 from db import Database
 from models import Reference, RefType, Author
 from exporter import export_txt
 from pdf_import import extract_metadata
 
-from PySide6.QtGui import QIcon, QAction, QImage, QPixmap
+from PySide6.QtGui import QAction, QImage, QPixmap
 from PySide6.QtCore import Qt, QUrl
 
 from firebase_sync import (
     upload_to_cloud,
     download_from_cloud
 )
-
+from styles import build_stylesheet
 
 TYPE_NAMES = {
     RefType.ARTICLE: "Статья",
@@ -43,10 +46,11 @@ TYPE_NAMES = {
 
 
 class AddReferenceDialog(QDialog):
-    def __init__(self, ref=None, parent=None):
+    def __init__(self, ref=None, parent=None, mode="manual"):
         super().__init__(parent)
 
         self.ref = ref
+        self.mode = mode
 
         self.setWindowTitle("Источник")
         self.resize(400, 300)
@@ -54,7 +58,6 @@ class AddReferenceDialog(QDialog):
         layout = QFormLayout(self)
 
         self.type_box = QComboBox()
-
         for ref_type, name in TYPE_NAMES.items():
             self.type_box.addItem(name, ref_type)
 
@@ -70,19 +73,21 @@ class AddReferenceDialog(QDialog):
         layout.addRow("Название", self.title_edit)
         layout.addRow("Авторы", self.authors_edit)
         layout.addRow("Год", self.year_edit)
-        layout.addRow("Ссылка", self.url_edit)
-        layout.addRow("PDF", self.file_edit)
+
+        if mode != "pdf":
+            layout.addRow("Ссылка", self.url_edit)
+
+        if mode == "edit":
+            layout.addRow("PDF", self.file_edit)
+            file_btn = QPushButton("Выбрать PDF")
+            file_btn.clicked.connect(self.choose_file)
+            layout.addRow(file_btn)
+
         layout.addRow("Теги", self.tags_edit)
         layout.addRow("Заметка", self.note_edit)
 
-        file_btn = QPushButton("Выбрать PDF")
-        file_btn.clicked.connect(self.choose_file)
-
-        layout.addRow(file_btn)
-
         save_btn = QPushButton("Сохранить")
         save_btn.clicked.connect(self.save)
-
         layout.addRow(save_btn)
 
         if ref:
@@ -148,10 +153,18 @@ class AddReferenceDialog(QDialog):
         ref.title = self.title_edit.text().strip()
         ref.authors = authors
         ref.year = year
-        ref.url = self.url_edit.text().strip()
-        ref.file_path = self.file_edit.text().strip()
+        if self.mode != "pdf":
+            ref.url = self.url_edit.text().strip()
+        if self.mode == "edit":
+            ref.file_path = self.file_edit.text().strip()
         ref.tags = tags
         ref.note = self.note_edit.toPlainText().strip()
+
+        ref.tags = tags
+        ref.note = self.note_edit.toPlainText().strip()
+
+        if ref.ref_type == RefType.WEBSITE and ref.accessed_date is None:
+            ref.accessed_date = datetime.now()
 
         return ref
 
@@ -213,8 +226,12 @@ class PdfPreview(QWidget):
         layout = QVBoxLayout(self)
 
         nav = QHBoxLayout()
-        self.prev_btn = QPushButton("◀")
-        self.next_btn = QPushButton("▶")
+        self.prev_btn = QPushButton()
+        self.prev_btn.setIcon(qta.icon("fa5s.chevron-left", color="white"))
+        self.next_btn = QPushButton()
+        self.next_btn.setIcon(qta.icon("fa5s.chevron-right", color="white"))
+        self.prev_btn.setFixedWidth(40)
+        self.next_btn.setFixedWidth(40)
         self.page_label = QLabel("")
         self.prev_btn.clicked.connect(lambda: self.go(-1))
         self.next_btn.clicked.connect(lambda: self.go(1))
@@ -225,10 +242,14 @@ class PdfPreview(QWidget):
         layout.addLayout(nav)
 
         self.image = QLabel(alignment=Qt.AlignCenter)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.image)
-        layout.addWidget(scroll)
+        self.image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.image.setMinimumSize(1, 1)
+        layout.addWidget(self.image, 1)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(80)
+        self._timer.timeout.connect(self.render)
 
     def load(self, path):
         if self.doc:
@@ -260,14 +281,36 @@ class PdfPreview(QWidget):
             self.render()
 
     def render(self):
+        if not self.doc:
+            return
+
+        w, h = self.image.width(), self.image.height()
+        if w < 20 or h < 20:
+            return
+
         page = self.doc[self.page_no]
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
+        rect = page.rect
+        zoom = min(w / rect.width, h / rect.height)
+
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         img = QImage(pix.samples, pix.width, pix.height, pix.stride,
                      QImage.Format_RGB888).copy()
+
+        self.image.setText("")
         self.image.setPixmap(QPixmap.fromImage(img))
         self.page_label.setText(f"Стр. {self.page_no + 1} / {len(self.doc)}")
         self.prev_btn.setEnabled(self.page_no > 0)
         self.next_btn.setEnabled(self.page_no < len(self.doc) - 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.doc:
+            self._timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.doc:
+            self._timer.start()
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -289,12 +332,10 @@ class MainWindow(QMainWindow):
 
         self.addToolBar(self.toolbar)
 
-        settings_action = QAction("⚙ Настройки", self)
+        settings_action = QAction(qta.icon("fa5s.cog", color="#6b7280"), "Настройки", self)
         settings_action.triggered.connect(self.open_settings)
 
         self.toolbar.addAction(settings_action)
-
-        self.apply_toolbar_style(dark=False)
 
         self.sidebar = QListWidget()
         self.sidebar.addItems([
@@ -315,24 +356,48 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_widget)
 
         left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(12, 0, 12, 0)
+        left_layout.setSpacing(12)
         right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(12, 0, 0, 0)
+        right_layout.setSpacing(12)
 
+        self.sidebar.setMinimumWidth(170)
+        self.sidebar.setMaximumWidth(240)
+
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 3)
+        splitter.setStretchFactor(2, 2)
+        splitter.setSizes([190, 600, 400])
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
 
-        self.add_btn = QPushButton("➕ Добавить")
-        self.delete_btn = QPushButton("🗑 Удалить")
-        self.import_btn = QPushButton("📥 Из PDF")
+        self.add_btn = QPushButton(" Добавить")
+        self.add_btn.setIcon(qta.icon("fa5s.plus", color="white"))
+
+        self.import_btn = QPushButton(" Из PDF")
+        self.import_btn.setIcon(qta.icon("fa5s.file-pdf", color="white"))
+
+        self.delete_btn = QPushButton(" Удалить")
+        self.delete_btn.setIcon(qta.icon("fa5s.trash", color="white"))
+        self.delete_btn.setObjectName("danger")
+
+        self.export_btn = QPushButton(" Экспорт")
+        self.export_btn.setIcon(qta.icon("fa5s.file-export", color="white"))
+
+        self.upload_btn = QPushButton(" Upload")
+        self.upload_btn.setIcon(qta.icon("fa5s.cloud-upload-alt", color="white"))
+
+        self.download_btn = QPushButton(" Download")
+        self.download_btn.setIcon(qta.icon("fa5s.cloud-download-alt", color="white"))
+
         self.import_btn.clicked.connect(self.import_pdf)
-        buttons.addWidget(self.import_btn)
-        self.export_btn = QPushButton("📄 Экспорт")
-        self.upload_btn = QPushButton("☁ Upload")
-        self.download_btn = QPushButton("☁ Download")
-
         self.upload_btn.clicked.connect(self.upload_cloud)
         self.download_btn.clicked.connect(self.download_cloud)
 
-        title = QLabel("📚 Literro — Менеджер литературы")
-        title.setStyleSheet("font-size: 24px; font-weight: bold; padding: 8px;")
+        title = QLabel("Literro — Менеджер литературы")
+        title.setObjectName("title")
 
         left_layout.addWidget(title)
 
@@ -340,6 +405,7 @@ class MainWindow(QMainWindow):
         self.search_edit.setPlaceholderText("Поиск...")
 
         buttons.addWidget(self.add_btn)
+        buttons.addWidget(self.import_btn)
         buttons.addWidget(self.delete_btn)
         buttons.addWidget(self.export_btn)
 
@@ -357,9 +423,9 @@ class MainWindow(QMainWindow):
 
         self.table = QTableWidget()
         self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
-        self.table.setStyleSheet("alternate-background-color: #f8fafc;")
         self.table.setColumnCount(5)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setDefaultSectionSize(180)
@@ -381,14 +447,6 @@ class MainWindow(QMainWindow):
         self.details = QTextBrowser()
         self.details.setOpenLinks(False)
         self.details.anchorClicked.connect(self.open_link)
-        self.details.setStyleSheet("""
-            QTextBrowser {
-                background: white;
-                border: 1px solid #d0d7de;
-                border-radius: 10px;
-                padding: 8px;
-            }
-        """)
 
         right_layout.addWidget(QLabel("Информация о записи"))
 
@@ -564,7 +622,7 @@ class MainWindow(QMainWindow):
         self.load_quotes()
 
     def add_reference(self):
-        dialog = AddReferenceDialog(parent=self)
+        dialog = AddReferenceDialog(parent=self, mode="manual")
         if dialog.exec():
             ref = dialog.get_reference()
             self.db.save(ref)
@@ -583,7 +641,7 @@ class MainWindow(QMainWindow):
         ref_id = int(self.table.item(row, 0).text())
         ref = self.db.get(ref_id)
 
-        dialog = AddReferenceDialog(ref=ref, parent=self)
+        dialog = AddReferenceDialog(ref=ref, parent=self, mode="edit")
 
         if dialog.exec():
             updated = dialog.get_reference()
@@ -628,190 +686,10 @@ class MainWindow(QMainWindow):
                 self.disable_dark_theme()
 
     def enable_dark_theme(self):
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #1e1e1e;
-                color: #f5f5f5;
-                font-size: 13px;
-            }
-
-            QLineEdit,
-            QTextEdit,
-            QListWidget,
-            QComboBox {
-                background-color: #2b2b2b;
-                color: white;
-                border: 1px solid #444;
-                border-radius: 8px;
-                padding: 6px;
-            }
-
-            QTableWidget {
-                background-color: #252526;
-                color: white;
-                border: none;
-                gridline-color: transparent;
-                alternate-background-color: #2d2d30;
-                selection-background-color: #3d6df2;
-                selection-color: white;
-            }
-
-            QTableWidget::item {
-                padding: 8px;
-            }
-
-            QHeaderView::section {
-                background-color: #323233;
-                color: white;
-                padding: 8px;
-                border: none;
-                border-bottom: 1px solid #444;
-                font-weight: bold;
-            }
-
-            QTableCornerButton::section {
-                background-color: #323233;
-                border: none;
-            }
-
-            QListWidget {
-                background-color: #2b2b2b;
-                color: white;
-                border-radius: 10px;
-                padding: 8px;
-            }
-
-            QListWidget::item {
-                padding: 6px;
-                border-radius: 6px;
-            }
-
-            QListWidget::item:hover {
-                background: #323233;
-            }
-
-            QListWidget::item:selected {
-                background-color: #3d6df2;
-                color: white;
-            }
-
-            QPushButton {
-                background-color: #2d2d30;
-                color: white;
-                border: 1px solid #444;
-                border-radius: 10px;
-                padding: 8px 14px;
-            }
-
-            QPushButton:hover {
-                background-color: #3a3a3d;
-            }
-
-            QPushButton:pressed {
-                background-color: #46464a;
-            }
-
-            QTabWidget::pane {
-                border: none;
-            }
-
-            QTabBar::tab {
-                background: #2b2b2b;
-                color: #cccccc;
-                padding: 8px 14px;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                margin-right: 2px;
-            }
-
-            QTabBar::tab:selected {
-                background: #3d6df2;
-                color: white;
-            }
-
-            QLabel {
-                color: white;
-            }
-        """)
-
-        self.apply_toolbar_style(dark=True)
+        QApplication.instance().setStyleSheet(build_stylesheet("dark"))
 
     def disable_dark_theme(self):
-        self.setStyleSheet("")
-
-        self.apply_toolbar_style(dark=False)
-
-        app = QApplication.instance()
-
-        app.setStyleSheet("""
-            QWidget {
-                font-size: 14px;
-            }
-
-            QMainWindow {
-                background-color: #f4f6f8;
-            }
-
-            QPushButton {
-                min-height: 36px;
-                background-color: #4f7cff;
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 8px 14px;
-                font-weight: bold;
-            }
-
-            QPushButton:hover {
-                background-color: #3f6df0;
-            }
-
-            QPushButton:pressed {
-                background-color: #345ed1;
-            }
-
-            QLineEdit, QTextEdit, QComboBox {
-                min-height: 32px;
-                background: white;
-                border: 1px solid #d0d7de;
-                border-radius: 8px;
-                padding: 6px;
-            }
-
-            QTableWidget {
-                selection-background-color: #dbeafe;
-                selection-color: black;
-                background: white;
-                border: 1px solid #d0d7de;
-                border-radius: 10px;
-                gridline-color: transparent;
-            }
-
-            QHeaderView::section {
-                background-color: #e9eef5;
-                color: black;
-                padding: 8px;
-                border: none;
-                font-weight: bold;
-            }
-
-            QListWidget {
-                background: white;
-                border: 1px solid #d0d7de;
-                border-radius: 10px;
-                padding: 6px;
-            }
-
-            QLabel {
-                color: black;
-                font-weight: bold;
-            }
-
-            QSplitter::handle {
-                background: #d0d7de;
-                width: 2px;
-            }
-        """)
+        QApplication.instance().setStyleSheet(build_stylesheet("light"))
 
     def open_settings(self):
         menu = QMenu(self)
@@ -894,7 +772,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", str(e))
             return
 
-        dialog = AddReferenceDialog(ref=ref, parent=self)  # предзаполненная форма
+        dialog = AddReferenceDialog(ref=ref, parent=self, mode="pdf")
         if dialog.exec():
             self.db.save(dialog.get_reference())
             self.load_data()
@@ -953,74 +831,8 @@ if __name__ == "__main__":
     app = QApplication([])
     window = MainWindow()
 
-    app.setStyleSheet("""
-        QWidget {
-            font-size: 14px;
-        }
-
-        QMainWindow {
-            background-color: #f4f6f8;
-        }
-
-        QPushButton {
-            min-height: 36px;
-            background-color: #4f7cff;
-            color: white;
-            border: none;
-            border-radius: 8px;
-            padding: 8px 14px;
-            font-weight: bold;
-        }
-
-        QPushButton:hover {
-            background-color: #3f6df0;
-        }
-
-        QPushButton:pressed {
-            background-color: #345ed1;
-        }
-
-        QLineEdit, QTextEdit, QComboBox {
-            min-height: 32px;
-            background: white;
-            border: 1px solid #d0d7de;
-            border-radius: 8px;
-            padding: 6px;
-        }
-
-        QTableWidget {
-            selection-background-color: #dbeafe;
-            selection-color: black;
-            background: white;
-            border: 1px solid #d0d7de;
-            border-radius: 10px;
-            gridline-color: #e5e7eb;
-        }
-
-        QHeaderView::section {
-            background-color: #e9eef5;
-            padding: 8px;
-            border: none;
-            font-weight: bold;
-        }
-
-        QListWidget {
-            background: transparent;
-            background: white;
-            border: 1px solid #d0d7de;
-            border-radius: 10px;
-            padding: 6px;
-        }
-
-        QLabel {
-            font-weight: bold;
-        }
-
-        QSplitter::handle {
-            background: #d0d7de;
-            width: 2px;
-        }
-    """)
+    app.setStyle("Fusion")
+    app.setStyleSheet(build_stylesheet("light"))
 
     window.show()
     app.exec()
